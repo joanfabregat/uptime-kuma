@@ -14,6 +14,8 @@ import StatusPage from "./pages/StatusPage.vue";
 import Entry from "./pages/Entry.vue";
 import ManageStatusPage from "./pages/ManageStatusPage.vue";
 import AddStatusPage from "./pages/AddStatusPage.vue";
+const OAuthLogin = () => import("./pages/OAuthLogin.vue");
+const OAuthConsent = () => import("./pages/OAuthConsent.vue");
 import NotFound from "./pages/NotFound.vue";
 import DockerHosts from "./components/settings/Docker.vue";
 import ManageMaintenance from "./pages/ManageMaintenance.vue";
@@ -172,6 +174,15 @@ const routes = [
     {
         path: "/setup-database",
         component: SetupDatabase,
+    },
+    {
+        // OAuth for MCP: the authorization server sends the browser here
+        path: "/oauth/login",
+        component: OAuthLogin,
+    },
+    {
+        path: "/oauth/consent",
+        component: OAuthConsent,
     },
     {
         path: "/status-page",

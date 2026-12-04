@@ -1,8 +1,11 @@
 import express from "express";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
-import { requireApiKey } from "../auth";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { authenticateApiKey, passApiGate, readApiKey } from "../auth";
+import { auth, getMcpOAuthConfig } from "../better-auth";
+import { isClientAuthorized, looksLikeJwt } from "../mcp-oauth";
 import * as checkVersion from "../check-version";
 import { log } from "../../src/util";
 // Load the API routes first, the tools are built from the operations they register
@@ -69,9 +72,106 @@ const nodeHandler = toNodeHandler(handler, {
     onerror: (error) => log.error("mcp", "MCP handler failed: " + error.message),
 });
 
+/**
+ * Copy the headers of an Express request into a Fetch API Headers object
+ * @param request Express request
+ * @returns Headers
+ */
+function toFetchHeaders(request: Request): Headers {
+    const headers = new Headers();
+    for (const [name, value] of Object.entries(request.headers)) {
+        if (Array.isArray(value)) {
+            headers.set(name, value.join(", "));
+        } else if (typeof value === "string") {
+            headers.set(name, value);
+        }
+    }
+    return headers;
+}
+
+/**
+ * Send a Fetch API response through Express, e.g. the 401 challenge built by better-auth
+ * @param source Fetch API response
+ * @param response Express response
+ * @returns {Promise<void>}
+ */
+async function sendFetchResponse(source: globalThis.Response, response: Response) {
+    response.status(source.status);
+    source.headers.forEach((value, name) => {
+        response.setHeader(name, value);
+    });
+    response.send(await source.text());
+}
+
+/**
+ * Authenticate an MCP request with an API key or, when OAuth for MCP is on, an OAuth access token.
+ * - OAuth off: exactly the API key check of the REST API.
+ * - OAuth on: a JWT bearer token must be an access token issued for this /mcp (signature, issuer, audience,
+ *   expiry) whose client the user still allows. Any other bearer token is checked as an API key.
+ *   A request without a token gets the RFC 9728 challenge pointing to the protected resource metadata.
+ * @param request Express request
+ * @param response Express response
+ * @param next Next handler
+ * @returns {Promise<void>}
+ */
+export async function requireMcpAccess(request: Request, response: Response, next: NextFunction) {
+    if (!(await passApiGate(response))) {
+        return;
+    }
+
+    const oauth = getMcpOAuthConfig();
+    const token = readApiKey(request.headers.authorization);
+
+    if (!oauth || (token && !looksLikeJwt(token))) {
+        await authenticateApiKey(request, response, next);
+        return;
+    }
+
+    let claims: Record<string, unknown> | null = null;
+    const verify = requireMcpAuth(
+        auth(),
+        async (_request, accessTokenClaims) => {
+            claims = accessTokenClaims;
+            return new globalThis.Response(null, { status: 204 });
+        },
+        { resource: oauth.resource }
+    );
+    const result = await verify(
+        new globalThis.Request(oauth.resource, {
+            method: request.method,
+            headers: toFetchHeaders(request),
+        })
+    );
+
+    if (!claims) {
+        await sendFetchResponse(result, response);
+        return;
+    }
+
+    const { sub, azp } = claims as Record<string, unknown>;
+    if (!(await isClientAuthorized(sub, azp))) {
+        log.warn("mcp", "Rejected an OAuth access token: the client is no longer authorized");
+        response
+            .status(401)
+            .set(
+                "WWW-Authenticate",
+                `Bearer error="invalid_token", error_description="The authorization was revoked", resource_metadata="${oauth.baseURL}/.well-known/oauth-protected-resource/mcp"`
+            )
+            .json({
+                jsonrpc: "2.0",
+                error: { code: -32000, message: "The authorization was revoked" },
+                id: null,
+            });
+        return;
+    }
+
+    response.locals.oauth = claims;
+    next();
+}
+
 const router = express.Router();
 
-router.all("/mcp", requireApiKey, async (request: Request, response: Response) => {
+router.all("/mcp", requireMcpAccess, async (request: Request, response: Response) => {
     try {
         // express.json() already parsed the body, hand it over to avoid re-reading the stream
         await nodeHandler(request, response, request.body);

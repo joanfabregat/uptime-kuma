@@ -4,8 +4,9 @@ import fs from "node:fs";
 import { GenericContainer, Wait } from "testcontainers";
 import { R } from "redbean-node";
 import { diffSchema, getExpectedSchema } from "@better-auth/core/db/internal";
-import { auth } from "../../server/better-auth";
+import { auth, reloadAuth } from "../../server/better-auth";
 import Database from "../../server/database.js";
+import { Settings } from "../../server/settings";
 
 const dataDir = "./data/test-better-auth-mysql-lowercase-tables";
 
@@ -84,6 +85,39 @@ test(
                 (finding) => finding.kind === "missing-table"
             );
             assert.deepStrictEqual(missingTables, [], "better-auth reports these tables as missing");
+
+            // OAuth for MCP adds the tables of its plugins (2026-12-04 migration)
+            await Settings.set("primaryBaseURL", "https://kuma.example.com");
+            await Settings.set("mcpOAuthEnabled", true);
+            assert.ok(await reloadAuth(), "OAuth for MCP must be on for the next checks");
+
+            const oauthFindings = diffSchema(getExpectedSchema(auth().options), storedTables).filter(
+                (finding) =>
+                    finding.kind === "missing-table" ||
+                    finding.table.startsWith("better_auth_oauth_") ||
+                    finding.table === "better_auth_jwks"
+            );
+            assert.deepStrictEqual(oauthFindings, [], "the OAuth tables do not match what better-auth expects");
+
+            // A registration writes the string[] and json fields, which MariaDB stores as text
+            const registration = await auth().handler(
+                new Request("https://kuma.example.com/api/auth/oauth2/register", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({
+                        client_name: "Test MCP client",
+                        redirect_uris: ["http://127.0.0.1:8976/callback"],
+                        token_endpoint_auth_method: "none",
+                        application_type: "native",
+                        grant_types: ["authorization_code", "refresh_token"],
+                        response_types: ["code"],
+                    }),
+                })
+            );
+            assert.strictEqual(registration.status, 201, await registration.clone().text());
+            const client = await R.getRow("SELECT redirectUris, grantTypes FROM better_auth_oauth_client");
+            assert.deepStrictEqual(JSON.parse(client.redirectUris), ["http://127.0.0.1:8976/callback"]);
+            assert.deepStrictEqual(JSON.parse(client.grantTypes), ["authorization_code", "refresh_token"]);
         } finally {
             try {
                 await Database.close();

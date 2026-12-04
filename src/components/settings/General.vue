@@ -232,6 +232,29 @@
                     {{ $t("apiDocumentation") }}:
                     <a href="/api/docs" target="_blank" rel="noopener">/api/docs</a>
                 </div>
+
+                <div v-if="settings.apiEnabled" class="form-check form-switch mt-3">
+                    <input
+                        id="mcpOAuthEnabled"
+                        v-model="settings.mcpOAuthEnabled"
+                        class="form-check-input"
+                        type="checkbox"
+                    />
+                    <label class="form-check-label" for="mcpOAuthEnabled">
+                        {{ $t("mcpOAuthEnable") }}
+                    </label>
+                </div>
+
+                <div v-if="settings.apiEnabled" class="form-text">
+                    {{ $t("mcpOAuthDescription") }}
+                </div>
+
+                <div
+                    v-if="settings.apiEnabled && settings.mcpOAuthEnabled && !mcpOAuthBaseURLUsable"
+                    class="form-text text-warning"
+                >
+                    {{ $t("mcpOAuthNeedsBaseURL") }}
+                </div>
             </div>
 
             <!-- Chrome Executable -->
@@ -296,6 +319,26 @@ export default {
         },
         guessTimezone() {
             return dayjs.tz.guess();
+        },
+        /**
+         * Whether the Primary Base URL can be the OAuth issuer, the same check as
+         * normalizeBaseURL() in server/mcp-oauth.ts: https, or http on a loopback host
+         * @returns {boolean} True when OAuth for MCP can be turned on
+         */
+        mcpOAuthBaseURLUsable() {
+            try {
+                const url = new URL((this.settings.primaryBaseURL || "").trim());
+                const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+                return (
+                    (url.protocol === "https:" || (url.protocol === "http:" && loopback)) &&
+                    !url.username &&
+                    !url.password &&
+                    !url.search &&
+                    !url.hash
+                );
+            } catch {
+                return false;
+            }
         },
     },
 
