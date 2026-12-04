@@ -49,6 +49,45 @@
                     </div>
                 </div>
             </div>
+
+            <div v-if="mcpOAuth.active || mcpOAuth.clients.length > 0" class="mcp-oauth" data-group="mcp-oauth">
+                <div class="mcp-oauth-header">
+                    <div class="title">{{ $t("Authorized MCP Clients") }}</div>
+                    <div class="notice">{{ $t("mcpOAuthClientsMsg") }}</div>
+                </div>
+
+                <div v-if="mcpOAuth.clients.length === 0" class="d-flex align-items-center justify-content-center my-3">
+                    {{ $t("No authorized MCP clients") }}
+                </div>
+
+                <div v-for="client in mcpOAuth.clients" :key="client.clientId" class="item active">
+                    <div class="left-part">
+                        <div class="circle"></div>
+                        <div class="info">
+                            <div class="title">{{ client.name || client.clientId }}</div>
+                            <div v-if="safeLink(client.uri)" class="status">
+                                <a :href="client.uri" target="_blank" rel="noopener noreferrer">{{ client.uri }}</a>
+                            </div>
+                            <div v-if="client.redirectHosts.length > 0" class="status">
+                                {{ $t("mcpOAuthRedirectsTo", { hosts: client.redirectHosts.join(", ") }) }}
+                            </div>
+                            <div class="date">
+                                {{ $t("mcpOAuthApprovedAt", { date: $root.datetime(client.approvedAt) }) }}
+                            </div>
+                            <div class="date">{{ $t("mcpOAuthScopes") }}: {{ client.scopes.join(" ") }}</div>
+                        </div>
+                    </div>
+
+                    <div class="buttons">
+                        <div class="btn-group" role="group">
+                            <button class="btn btn-danger" @click="revokeDialog(client)">
+                                <font-awesome-icon icon="trash" />
+                                {{ $t("Revoke") }}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
         </div>
 
         <div class="text-center mt-3" style="font-size: 13px">
@@ -59,6 +98,16 @@
 
         <Confirm ref="confirmDelete" btn-style="btn-danger" :yes-text="$t('Yes')" :no-text="$t('No')" @yes="deleteKey">
             {{ $t("deleteAPIKeyMsg") }}
+        </Confirm>
+
+        <Confirm
+            ref="confirmRevoke"
+            btn-style="btn-danger"
+            :yes-text="$t('Yes')"
+            :no-text="$t('No')"
+            @yes="revokeClient"
+        >
+            {{ $t("revokeMcpOAuthClientMsg", { name: selectedClient?.name || selectedClient?.clientId }) }}
         </Confirm>
 
         <APIKeyDialog ref="apiKeyDialog" @keyAdded="loadAPIKeys" />
@@ -78,6 +127,11 @@ export default {
         return {
             apiKeyList: [],
             selectedKeyID: null,
+            mcpOAuth: {
+                active: false,
+                clients: [],
+            },
+            selectedClient: null,
         };
     },
     computed: {
@@ -101,6 +155,7 @@ export default {
 
     mounted() {
         this.loadAPIKeys();
+        this.loadMcpOAuthClients();
     },
 
     methods: {
@@ -120,6 +175,52 @@ export default {
                 return "expired";
             }
             return "active";
+        },
+
+        /**
+         * Load the MCP clients the user has authorized through OAuth
+         * @returns {void}
+         */
+        loadMcpOAuthClients() {
+            this.$root.getSocket().emit("getMcpOAuthClients", (res) => {
+                if (res.ok) {
+                    this.mcpOAuth = { active: res.active, clients: res.clients };
+                }
+            });
+        },
+
+        /**
+         * Whether a client URI can be shown as a link. The client registered it, so only http(s).
+         * @param {string|null} uri Client URI
+         * @returns {boolean} True for an http or https URL
+         */
+        safeLink(uri) {
+            try {
+                return ["http:", "https:"].includes(new URL(uri).protocol);
+            } catch {
+                return false;
+            }
+        },
+
+        /**
+         * Show dialog to confirm revoking an MCP client
+         * @param {object} client Authorized client
+         * @returns {void}
+         */
+        revokeDialog(client) {
+            this.selectedClient = client;
+            this.$refs.confirmRevoke.show();
+        },
+
+        /**
+         * Revoke the selected MCP client: its tokens stop working at once
+         * @returns {void}
+         */
+        revokeClient() {
+            this.$root.getSocket().emit("revokeMcpOAuthClient", this.selectedClient.clientId, (res) => {
+                this.$root.toastRes(res);
+                this.loadMcpOAuthClients();
+            });
         },
 
         /**
@@ -164,6 +265,22 @@ export default {
 .add-btn {
     padding-top: 20px;
     padding-bottom: 20px;
+}
+
+.mcp-oauth-header {
+    margin-top: 30px;
+    padding: 0 10px 10px;
+
+    .title {
+        font-weight: bold;
+        font-size: 20px;
+    }
+
+    .notice {
+        font-size: 14px;
+        opacity: 0.8;
+        margin-top: 5px;
+    }
 }
 
 .legacy-header {

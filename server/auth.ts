@@ -229,12 +229,26 @@ export function readApiKey(authorization?: string | string[]): string | null {
  * @returns Promise resolved when the middleware is done
  */
 export async function requireApiKey(req: express.Request, res: express.Response, next: express.NextFunction) {
+    if (!(await passApiGate(res))) {
+        return;
+    }
+
+    await authenticateApiKey(req, res, next);
+}
+
+/**
+ * Checks every API request passes before authentication: the API is enabled and the rate limit allows it.
+ * Answers 403 or 429 itself when it does not.
+ * @param res Express response
+ * @returns True when the request may go on
+ */
+export async function passApiGate(res: express.Response): Promise<boolean> {
     if (!(await Settings.get("apiEnabled"))) {
         res.status(403).json({
             ok: false,
             msg: "The API is disabled",
         });
-        return;
+        return false;
     }
 
     // One token per request, a rejected request still counts
@@ -243,9 +257,21 @@ export async function requireApiKey(req: express.Request, res: express.Response,
             ok: false,
             msg: "Too frequently, try again later.",
         });
-        return;
+        return false;
     }
 
+    return true;
+}
+
+/**
+ * Authenticate a request with the API key of its `Authorization` header, after {@link passApiGate}.
+ * Sets `response.locals.apiKey` and `response.locals.session` for the route.
+ * @param req Express request
+ * @param res Express response
+ * @param next Next handler in chain
+ * @returns Promise resolved when the middleware is done
+ */
+export async function authenticateApiKey(req: express.Request, res: express.Response, next: express.NextFunction) {
     const apiKey = readApiKey(req.headers.authorization);
 
     if (!apiKey) {

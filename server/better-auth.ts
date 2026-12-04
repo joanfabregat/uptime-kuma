@@ -17,6 +17,7 @@ import * as oldAuth from "./auth";
 import { symmetricEncrypt, hashPassword } from "better-auth/crypto";
 // @ts-ignore
 import config from "./config.js";
+import { loadMcpOAuthConfig, mcpOAuthPlugins, type McpOAuthConfig } from "./mcp-oauth";
 
 export type BetterAuthUser = ReturnType<typeof createAuthInstance>["$Infer"]["Session"]["user"];
 
@@ -29,6 +30,9 @@ export function genInternalEmail() {
 }
 
 let authInstance: ReturnType<typeof createAuthInstance>;
+
+// OAuth for MCP as the current instance was built with it, null while it is off
+let mcpOAuthConfig: McpOAuthConfig | null = null;
 
 /**
  * Whether the HIBP password check is enabled (`UPTIME_KUMA_DISABLE_LEAK_PWD_CHECK` / `--disable-leak-pwd-check`).
@@ -56,8 +60,31 @@ export function auth(force = false) {
         return authInstance;
     }
 
-    authInstance = createAuthInstance();
+    authInstance = createAuthInstance(mcpOAuthConfig);
     return authInstance;
+}
+
+/**
+ * Read the OAuth for MCP settings and rebuild the better-auth instance with or without its plugins.
+ * Plugins are fixed when an instance is built, so this runs at startup and when
+ * the setting or the Primary Base URL changes.
+ * @returns The OAuth configuration in effect, or null when OAuth for MCP is off
+ */
+export async function reloadAuth() {
+    mcpOAuthConfig = await loadMcpOAuthConfig();
+    auth(true);
+    if (mcpOAuthConfig) {
+        log.info("auth", `OAuth for MCP is on, issuer ${mcpOAuthConfig.issuer}`);
+    }
+    return mcpOAuthConfig;
+}
+
+/**
+ * OAuth for MCP as the current instance was built with it
+ * @returns The configuration, or null when OAuth for MCP is off
+ */
+export function getMcpOAuthConfig() {
+    return mcpOAuthConfig;
 }
 
 /**
@@ -113,10 +140,11 @@ function leakCheckFailOpen(): BetterAuthPlugin {
 
 /**
  * Create a new instance of better-auth
+ * @param oauth OAuth for MCP configuration, null to leave it out
  * @throws Error if Database.initDataDir() has not been called
  * @returns A new instance
  */
-function createAuthInstance() {
+function createAuthInstance(oauth: McpOAuthConfig | null = null) {
     // Check if Database.initDataDir() has been called before using this function
     if (!Database.dataDir) {
         throw new Error(
@@ -135,9 +163,14 @@ function createAuthInstance() {
     return betterAuth({
         database: authDatabase,
 
-        // Just want to silent the warning message
-        // As we don't use callback/redirect, it is not used
-        baseURL: "http://localhost:3000",
+        // Without OAuth for MCP no callback/redirect uses it, the value only silences a warning.
+        // With it, the base URL is the Primary Base URL, the issuer of the access tokens.
+        baseURL: oauth ? oauth.baseURL : "http://localhost:3000",
+
+        advanced: {
+            // Keep the cookie names when the base URL is https, Uptime Kuma sets Secure itself (secureResponseCookies)
+            useSecureCookies: false,
+        },
 
         secret: getAuthSecret(),
         // Should be handled in Express.js, check better-auth-router.ts
@@ -160,6 +193,8 @@ function createAuthInstance() {
             "/admin/revoke-user-session",
             "/admin/revoke-user-sessions",
             "/admin/has-permission",
+            // The jwt plugin's session-to-JWT endpoint, OAuth clients get their tokens from /oauth2/token
+            ...(oauth ? ["/token"] : []),
         ],
 
         emailAndPassword: {
@@ -216,6 +251,9 @@ function createAuthInstance() {
                     },
                 },
             }),
+
+            // OAuth sign-in for MCP clients, only when enabled in the settings
+            ...(oauth ? mcpOAuthPlugins(oauth) : []),
 
             // It is not suitable for "Disable Auth", because it can not turn on/off after init.
             //anonymous(),

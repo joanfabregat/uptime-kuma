@@ -14,7 +14,13 @@ import {
     allowDevOrigin,
 } from "./util";
 import { getRandomInt, isDevEnv, log, sleep } from "../src/util";
-import { auth, createHeaders, doubleCheckPassword, getDisableAuthSession, getSessionFromHeaders } from "./better-auth";
+import {
+    createHeaders,
+    doubleCheckPassword,
+    getDisableAuthSession,
+    getSessionFromHeaders,
+    reloadAuth,
+} from "./better-auth";
 import { createBetterAuthRouter, needSetup } from "./routers/better-auth-router";
 import { readApiKey } from "./auth";
 import { initAdminFromEnv } from "./initial-admin";
@@ -192,6 +198,7 @@ const { proxySocketHandler } = require("./socket-handlers/proxy-socket-handler")
 const { dockerSocketHandler } = require("./socket-handlers/docker-socket-handler");
 const { maintenanceSocketHandler } = require("./socket-handlers/maintenance-socket-handler");
 const { apiKeySocketHandler } = require("./socket-handlers/api-key-socket-handler");
+const { mcpOAuthSocketHandler } = require("./socket-handlers/mcp-oauth-socket-handler");
 const { generalSocketHandler } = require("./socket-handlers/general-socket-handler");
 const { Settings } = require("./settings");
 const apicache = require("./utils/response-cache");
@@ -230,8 +237,8 @@ app.use(function (req, res, next) {
         process.exit(1);
     }
 
-    // Init Better Auth
-    auth();
+    // Init Better Auth, with OAuth for MCP when it is enabled in the settings
+    await reloadAuth();
 
     // Create the initial admin user from env, only when the database has no user yet
     try {
@@ -360,6 +367,10 @@ app.use(function (req, res, next) {
     // API Router
     const apiRouter = require("./routers/api-router");
     app.use(apiRouter);
+
+    // OAuth discovery documents for MCP clients, before the better-auth router which owns /api/auth/*
+    const mcpOAuthRouter = require("./routers/mcp-oauth-router").default;
+    app.use(mcpOAuthRouter);
 
     // MCP Router, a TypeScript module, so `require` hands back its namespace
     const mcpRouter = require("./routers/mcp-router").default;
@@ -1199,6 +1210,8 @@ app.use(function (req, res, next) {
                 const previousChromeExecutable = await Settings.get("chromeExecutable");
                 const previousNSCDStatus = await Settings.get("nscd");
                 const previousPrometheusApiEnabled = await Settings.get("prometheusApiEnabled");
+                const previousMcpOAuthEnabled = await Settings.get("mcpOAuthEnabled");
+                const previousPrimaryBaseURL = await Settings.get("primaryBaseURL");
 
                 await setSettings("general", data);
                 server.entryPage = data.entryPage;
@@ -1210,6 +1223,15 @@ app.use(function (req, res, next) {
                     } else {
                         stopPrometheusMetrics();
                     }
+                }
+
+                // OAuth for MCP adds plugins to better-auth and uses the Primary Base URL as its issuer,
+                // both are fixed when the instance is built
+                if (
+                    previousMcpOAuthEnabled !== data.mcpOAuthEnabled ||
+                    previousPrimaryBaseURL !== data.primaryBaseURL
+                ) {
+                    await reloadAuth();
                 }
 
                 // Also need to apply timezone globally
@@ -1429,6 +1451,7 @@ app.use(function (req, res, next) {
         dockerSocketHandler(socket);
         maintenanceSocketHandler(socket);
         apiKeySocketHandler(socket);
+        mcpOAuthSocketHandler(socket);
         remoteBrowserSocketHandler(socket);
         generalSocketHandler(socket, server);
         chartSocketHandler(socket);

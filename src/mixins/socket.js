@@ -19,6 +19,7 @@ const noSocketIOPages = [
     /^\/status-page$/, //  /status-page
     /^\/status/, // /status**
     /^\/$/, //  /
+    /^\/oauth\//, // /oauth/login and /oauth/consent, they only talk to /api/auth
 ];
 
 const favicon = new Favico({
