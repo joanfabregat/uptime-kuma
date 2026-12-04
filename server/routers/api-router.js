@@ -19,6 +19,7 @@ const { z } = require("zod");
 const { createDocument } = require("zod-openapi");
 const { apiReference } = require("@scalar/express-api-reference");
 const checkVersion = require("../check-version");
+const { ApiError, parseRequestInput } = require("../api-operation");
 
 const apiPaths = {};
 
@@ -29,19 +30,28 @@ const apiPaths = {};
 const apiOperations = [];
 
 /**
- * Create the Express handler of a route that only declares `resolve`
+ * Create the Express handler of a route that only declares `resolve`.
+ * The path and query parameters are checked against `requestParams` first, and `resolve`
+ * receives the parsed values, the same input the MCP tool passes.
  * @param {object} operation OpenAPI operation with a `resolve` function
  * @returns {Function} Express handler answering `{ ok: true, ...body }`
  */
 function createRouteHandler(operation) {
     return async (request, response) => {
         try {
-            const body = await operation.resolve(request);
+            const body = await operation.resolve(parseRequestInput(operation, request));
             response.json({
                 ok: true,
                 ...body,
             });
         } catch (e) {
+            if (e instanceof ApiError) {
+                response.status(e.status).json({
+                    ok: false,
+                    msg: e.message,
+                });
+                return;
+            }
             log.error("api", `Failed to run ${operation.operationId}: ` + e.message);
             response.status(500).json({
                 ok: false,
