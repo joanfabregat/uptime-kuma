@@ -275,6 +275,124 @@ test("API", async (t) => {
         }
     });
 
+    await t.test("GET /api/monitors/:id routes validate parameters and answer 404 for an unknown monitor", async () => {
+        const monitor = R.dispense("monitor");
+        monitor.name = "api-detail";
+        monitor.type = "http";
+        monitor.url = "https://user:pass@example.com/status?key=1";
+        monitor.interval = 60;
+        monitor.active = 0;
+        await R.store(monitor);
+
+        const { default: apiRouter } = await import("../../server/routers/api-router");
+        const app = express();
+        app.use(apiRouter);
+
+        const httpServer = app.listen(0, "127.0.0.1");
+        await new Promise((resolve) => httpServer.once("listening", resolve));
+        const baseUrl = `http://127.0.0.1:${(httpServer.address() as AddressInfo).port}`;
+        const headers = { authorization: `Bearer ${apiKey}` };
+
+        /**
+         * GET a path with the test API key
+         * @param {string} path Request path
+         * @returns {Promise<object>} Status and parsed body
+         */
+        async function get(path: string) {
+            const response = await fetch(`${baseUrl}${path}`, { headers });
+            return { status: response.status, body: await response.json() };
+        }
+
+        try {
+            await Settings.set("apiEnabled", true);
+
+            const unauthenticated = await fetch(`${baseUrl}/api/monitors/${monitor.id}`);
+            assert.strictEqual(unauthenticated.status, 401);
+
+            const detail = await get(`/api/monitors/${monitor.id}`);
+            assert.strictEqual(detail.status, 200);
+            assert.strictEqual(detail.body.ok, true);
+            assert.strictEqual(detail.body.monitor.name, "api-detail");
+            assert.strictEqual(detail.body.monitor.active, false);
+            assert.strictEqual(detail.body.monitor.target.url, "https://example.com/status");
+            assert.strictEqual(detail.body.monitor.latestHeartbeat, null);
+
+            const invalidID = await get("/api/monitors/abc");
+            assert.strictEqual(invalidID.status, 400);
+            assert.deepStrictEqual(Object.keys(invalidID.body).sort(), ["msg", "ok"]);
+            assert.match(invalidID.body.msg, /^id: /);
+
+            const invalidLimit = await get(`/api/monitors/${monitor.id}/heartbeats?limit=500`);
+            assert.strictEqual(invalidLimit.status, 400);
+            assert.match(invalidLimit.body.msg, /^limit: /);
+
+            const invalidPeriod = await get(`/api/monitors/${monitor.id}/uptime?period=2y`);
+            assert.strictEqual(invalidPeriod.status, 400);
+            assert.match(invalidPeriod.body.msg, /^period: /);
+
+            const heartbeats = await get(`/api/monitors/${monitor.id}/heartbeats?limit=5&hours=24&important=false`);
+            assert.strictEqual(heartbeats.status, 200);
+            assert.deepStrictEqual(heartbeats.body.heartbeats, []);
+
+            const uptime = await get(`/api/monitors/${monitor.id}/uptime?period=30d`);
+            assert.strictEqual(uptime.status, 200);
+            assert.strictEqual(uptime.body.uptime.period, "30d");
+
+            const certificate = await get(`/api/monitors/${monitor.id}/certificate`);
+            assert.strictEqual(certificate.status, 200);
+            assert.strictEqual(certificate.body.certificate, null);
+
+            for (const path of ["", "/heartbeats", "/uptime", "/certificate"]) {
+                const missing = await get(`/api/monitors/999999${path}`);
+                assert.strictEqual(missing.status, 404, path);
+                assert.deepStrictEqual(missing.body, { ok: false, msg: "Monitor not found" });
+            }
+        } finally {
+            await new Promise((resolve) => httpServer.close(resolve));
+            await R.trash(monitor);
+        }
+    });
+
+    await t.test("GET /api/openapi.json documents path and query parameters", async () => {
+        const { default: apiRouter } = await import("../../server/routers/api-router");
+        const app = express();
+        app.use(apiRouter);
+
+        const httpServer = app.listen(0, "127.0.0.1");
+        await new Promise((resolve) => httpServer.once("listening", resolve));
+        const baseUrl = `http://127.0.0.1:${(httpServer.address() as AddressInfo).port}`;
+
+        try {
+            await Settings.set("apiEnabled", true);
+            const response = await fetch(`${baseUrl}/api/openapi.json`, {
+                headers: { authorization: `Bearer ${apiKey}` },
+            });
+            const spec = await response.json();
+
+            // OpenAPI writes `{id}`, never the Express `:id`
+            assert.ok(Object.keys(spec.paths).every((path) => !path.includes(":")));
+
+            const heartbeats = spec.paths["/api/monitors/{id}/heartbeats"].get;
+            assert.strictEqual(heartbeats.operationId, "get_monitor_heartbeats");
+            const parameters = Object.fromEntries(
+                heartbeats.parameters.map((parameter: { name: string }) => [parameter.name, parameter])
+            );
+            assert.strictEqual(parameters.id.in, "path");
+            assert.strictEqual(parameters.id.required, true);
+            assert.strictEqual(parameters.limit.in, "query");
+            assert.strictEqual(parameters.limit.schema.maximum, 100);
+            assert.strictEqual(parameters.hours.in, "query");
+            assert.strictEqual(parameters.important.in, "query");
+            assert.strictEqual(heartbeats.responses["404"].description, "The monitor does not exist");
+
+            for (const path of ["/api/monitors/{id}", "/api/monitors/{id}/uptime", "/api/monitors/{id}/certificate"]) {
+                assert.deepStrictEqual(spec.paths[path].get.security, [{ bearerAuth: [] }], path);
+            }
+        } finally {
+            await new Promise((resolve) => httpServer.close(resolve));
+        }
+    });
+
     await t.test("the API router keeps the existing badge and entry-page routes", async () => {
         const { default: apiRouter } = await import("../../server/routers/api-router");
         const paths: string[] = [];
@@ -301,6 +419,7 @@ test("API", async (t) => {
         assert.ok(paths.includes("/api/badge/:id/uptime/:duration?"));
         assert.ok(paths.includes("/api/info"));
         assert.ok(paths.includes("/api/monitors"));
+        assert.ok(paths.includes("/api/monitors/:id"));
     });
 
     await t.test("GET /api/info accepts more than 10 requests per key", async () => {
