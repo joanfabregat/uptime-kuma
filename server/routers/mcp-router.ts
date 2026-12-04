@@ -5,18 +5,10 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import { requireApiKey } from "../auth";
 import * as checkVersion from "../check-version";
 import { log } from "../../src/util";
+import { ApiError, buildInputSchema, splitInput } from "../api-operation";
+import type { ApiOperation } from "../api-operation";
 // Load the API routes first, the tools are built from the operations they register
 import apiRouter from "./api-router";
-
-/**
- * A documented route that answers with data, bridged to one MCP tool
- */
-interface ApiOperation {
-    operationId: string;
-    summary?: string;
-    description?: string;
-    resolve: (request: unknown) => Promise<Record<string, unknown>>;
-}
 
 /**
  * Wrap a payload as the single JSON text block of a tool result
@@ -35,8 +27,43 @@ function jsonResult(payload: Record<string, unknown>) {
 }
 
 /**
+ * Wrap an error message as a tool result the model can read and act on
+ * @param message Message for the caller
+ * @returns MCP tool error result
+ */
+function errorResult(message: string) {
+    return {
+        isError: true,
+        content: [
+            {
+                type: "text" as const,
+                text: message,
+            },
+        ],
+    };
+}
+
+/**
+ * Run an operation for a tool call, with the same error answers as the HTTP route
+ * @param operation Documented operation
+ * @param args Tool arguments, already checked against the input schema
+ * @returns MCP tool result
+ */
+async function callOperation(operation: ApiOperation, args: Record<string, unknown> | undefined) {
+    try {
+        return jsonResult(await operation.resolve(splitInput(operation, args)));
+    } catch (e) {
+        if (e instanceof ApiError) {
+            return errorResult(e.message);
+        }
+        log.error("mcp", `Failed to run ${operation.operationId}: ` + (e as Error).message);
+        return errorResult(operation.errorMessage || "Internal server error");
+    }
+}
+
+/**
  * Build a fresh MCP server, the handler calls it once per request so no state is shared
- * @returns MCP server with one tool per parameterless GET route
+ * @returns MCP server with one read-only tool per documented GET route
  */
 function createServer() {
     const mcpServer = new McpServer({
@@ -44,11 +71,11 @@ function createServer() {
         version: checkVersion.version,
     });
 
-    const operations: ApiOperation[] = apiRouter.apiOperations;
+    const operations: { method: string; path: string; operation: ApiOperation }[] = apiRouter.apiOperations;
 
-    for (const { method, path, operation } of operations) {
-        // A route with a path parameter needs an input schema, so it is not bridged yet
-        if (method !== "get" || path.includes(":")) {
+    for (const { method, operation } of operations) {
+        // Tools only read, a route that changes something is not bridged
+        if (method !== "get") {
             continue;
         }
 
@@ -56,8 +83,13 @@ function createServer() {
             operation.operationId,
             {
                 description: operation.description || operation.summary,
+                inputSchema: buildInputSchema(operation),
+                annotations: {
+                    readOnlyHint: true,
+                    openWorldHint: false,
+                },
             },
-            async () => jsonResult(await operation.resolve({ params: {}, query: {} }))
+            async (args: Record<string, unknown>) => callOperation(operation, args)
         );
     }
 

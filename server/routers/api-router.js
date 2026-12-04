@@ -19,6 +19,8 @@ const { z } = require("zod");
 const { createDocument } = require("zod-openapi");
 const { apiReference } = require("@scalar/express-api-reference");
 const checkVersion = require("../check-version");
+const { ApiError, parseRequestInput } = require("../api-operation");
+const monitorApi = require("../monitor-api");
 
 const apiPaths = {};
 
@@ -29,19 +31,28 @@ const apiPaths = {};
 const apiOperations = [];
 
 /**
- * Create the Express handler of a route that only declares `resolve`
+ * Create the Express handler of a route that only declares `resolve`.
+ * The path and query parameters are checked against `requestParams` first, and `resolve`
+ * receives the parsed values, the same input the MCP tool passes.
  * @param {object} operation OpenAPI operation with a `resolve` function
  * @returns {Function} Express handler answering `{ ok: true, ...body }`
  */
 function createRouteHandler(operation) {
     return async (request, response) => {
         try {
-            const body = await operation.resolve(request);
+            const body = await operation.resolve(parseRequestInput(operation, request));
             response.json({
                 ok: true,
                 ...body,
             });
         } catch (e) {
+            if (e instanceof ApiError) {
+                response.status(e.status).json({
+                    ok: false,
+                    msg: e.message,
+                });
+                return;
+            }
             log.error("api", `Failed to run ${operation.operationId}: ` + e.message);
             response.status(500).json({
                 ok: false,
@@ -75,8 +86,11 @@ function createApiRouter() {
                 delete documented.resolve;
                 delete documented.errorMessage;
 
-                apiPaths[path] = {
-                    ...(apiPaths[path] || {}),
+                // OpenAPI writes path parameters as `{id}`, Express routes use `:id`
+                const documentedPath = path.replace(/:(\w+)/g, "{$1}");
+
+                apiPaths[documentedPath] = {
+                    ...(apiPaths[documentedPath] || {}),
                     [method]: {
                         security: [{ bearerAuth: [] }],
                         ...documented,
@@ -231,6 +245,182 @@ openAPIRouter.get("/api/monitors", requireApiKey, {
         200: okResponse("Monitor list", {
             monitors: z.array(monitorSchema),
         }),
+    },
+});
+
+/*
+ * Monitor details, read-only
+ */
+const monitorIdParams = {
+    path: z.object({
+        id: z.coerce.number().int().positive().meta({ description: "Monitor id" }),
+    }),
+};
+
+const monitorErrorResponses = {
+    400: errorResponse("Invalid parameter"),
+    404: errorResponse("The monitor does not exist"),
+};
+
+const heartbeatSchema = z
+    .object({
+        status: z.number().meta({ description: "0 down, 1 up, 2 pending, 3 maintenance" }),
+        statusName: z.enum(["down", "up", "pending", "maintenance", "unknown"]),
+        time: z.string().meta({ description: "UTC, `YYYY-MM-DD HH:mm:ss.SSS`" }),
+        msg: z.string(),
+        ping: z.number().nullable().meta({ description: "Response time in ms" }),
+    })
+    .meta({ id: "LatestHeartbeat" });
+
+const monitorDetailSchema = monitorSchema
+    .extend({
+        description: z.string().nullable(),
+        target: z.object({
+            url: z.string().nullable().meta({ description: "Without credentials, query string or fragment" }),
+            hostname: z.string().nullable(),
+            port: z.number().nullable(),
+        }),
+        retryInterval: z.number().nullable(),
+        maxretries: z.number().nullable(),
+        timeout: z.number().nullable(),
+        upsideDown: z.boolean(),
+        expiryNotification: z.boolean(),
+        underMaintenance: z.boolean(),
+        latestHeartbeat: heartbeatSchema.nullable(),
+    })
+    .meta({ id: "MonitorDetail" });
+
+const heartbeatListItemSchema = heartbeatSchema
+    .extend({
+        important: z.boolean().meta({ description: "The status changed with this heartbeat" }),
+        duration: z.number().nullable().meta({ description: "Seconds since the previous heartbeat" }),
+        retries: z.number(),
+    })
+    .meta({ id: "Heartbeat" });
+
+const certificateSchema = z
+    .object({
+        certType: z.string().nullable(),
+        subject: z.record(z.string(), z.unknown()).nullable(),
+        issuer: z.record(z.string(), z.unknown()).nullable(),
+        validFrom: z.string().nullable(),
+        validTo: z.string().nullable(),
+        daysRemaining: z.number().nullable(),
+        validFor: z.array(z.string()),
+        serialNumber: z.string().nullable(),
+        fingerprint256: z.string().nullable(),
+    })
+    .meta({ id: "Certificate" });
+
+const tlsInfoSchema = z
+    .object({
+        valid: z.boolean().meta({ description: "The chain was trusted at the last check" }),
+        hostnameMatchMonitorUrl: z.boolean().nullable(),
+        daysRemaining: z.number().nullable().meta({ description: "Days until the server certificate expires" }),
+        chain: z.array(certificateSchema).meta({ description: "Server certificate first, then its issuers" }),
+    })
+    .meta({ id: "TlsInfo" });
+
+openAPIRouter.get("/api/monitors/:id", requireApiKey, {
+    operationId: "get_monitor",
+    summary: "Get a monitor",
+    description:
+        "One monitor: the fields of the monitor list, plus its target, timing, maintenance state and latest heartbeat. Secrets are never included.",
+    errorMessage: "Failed to get the monitor",
+    requestParams: monitorIdParams,
+    resolve: async ({ params }) => ({
+        monitor: await monitorApi.getMonitorDetails(params.id),
+    }),
+    responses: {
+        200: okResponse("Monitor", {
+            monitor: monitorDetailSchema,
+        }),
+        ...monitorErrorResponses,
+    },
+});
+
+openAPIRouter.get("/api/monitors/:id/heartbeats", requireApiKey, {
+    operationId: "get_monitor_heartbeats",
+    summary: "Get the recent heartbeats of a monitor",
+    description: `Newest first, at most ${monitorApi.MAX_HEARTBEATS}. Optionally only the last \`hours\` hours, or only status changes.`,
+    errorMessage: "Failed to get the heartbeats",
+    requestParams: {
+        ...monitorIdParams,
+        query: z.object({
+            limit: z.coerce
+                .number()
+                .int()
+                .min(1)
+                .max(monitorApi.MAX_HEARTBEATS)
+                .default(20)
+                .meta({ description: "Most heartbeats to return" }),
+            hours: z.coerce
+                .number()
+                .int()
+                .min(1)
+                .max(monitorApi.MAX_HEARTBEAT_HOURS)
+                .optional()
+                .meta({ description: "Only heartbeats from the last N hours" }),
+            important: z
+                .preprocess((value) => (value === "true" ? true : value === "false" ? false : value), z.boolean())
+                .optional()
+                .meta({ description: "Only heartbeats where the status changed" }),
+        }),
+    },
+    resolve: async ({ params, query }) => ({
+        heartbeats: await monitorApi.getMonitorHeartbeats(params.id, query),
+    }),
+    responses: {
+        200: okResponse("Heartbeats, newest first", {
+            heartbeats: z.array(heartbeatListItemSchema),
+        }),
+        ...monitorErrorResponses,
+    },
+});
+
+openAPIRouter.get("/api/monitors/:id/uptime", requireApiKey, {
+    operationId: "get_monitor_uptime",
+    summary: "Get the uptime and average response time of a monitor",
+    description: "From the same aggregates as the dashboard and the badges.",
+    errorMessage: "Failed to get the uptime",
+    requestParams: {
+        ...monitorIdParams,
+        query: z.object({
+            period: z.enum(monitorApi.UPTIME_PERIODS).default("24h").meta({ description: "Time window" }),
+        }),
+    },
+    resolve: async ({ params, query }) => ({
+        uptime: await monitorApi.getMonitorUptime(params.id, query.period),
+    }),
+    responses: {
+        200: okResponse("Uptime", {
+            uptime: z
+                .object({
+                    period: z.enum(monitorApi.UPTIME_PERIODS),
+                    uptime: z.number().meta({ description: "Between 0 and 1" }),
+                    avgResponseTime: z.number().nullable().meta({ description: "Milliseconds" }),
+                })
+                .meta({ id: "Uptime" }),
+        }),
+        ...monitorErrorResponses,
+    },
+});
+
+openAPIRouter.get("/api/monitors/:id/certificate", requireApiKey, {
+    operationId: "get_monitor_certificate",
+    summary: "Get the TLS certificate of a monitor",
+    description:
+        "As recorded at the monitor's last HTTPS check. `certificate` is null when none is recorded, e.g. for a monitor that does not use TLS.",
+    errorMessage: "Failed to get the certificate",
+    requestParams: monitorIdParams,
+    resolve: async ({ params }) => ({
+        certificate: await monitorApi.getMonitorCertificate(params.id),
+    }),
+    responses: {
+        200: okResponse("Certificate", {
+            certificate: tlsInfoSchema.nullable(),
+        }),
+        ...monitorErrorResponses,
     },
 });
 
